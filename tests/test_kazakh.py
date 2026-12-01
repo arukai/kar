@@ -93,3 +93,16 @@ import pytest as _pytest
 ])
 def test_kazakh_new_commands(phrase, expected):
     assert kazakh.canon(phrase) == expected
+
+
+def test_kazakh_example_chips_are_understood():
+    """Примеры на главном экране не должны быть фразами, которые KAR сама не поймёт."""
+    import i18n
+    for item in i18n.LISTS["kk"]["chips"]:
+        label, _, command = item.partition("::")
+        assert command and len(label) <= 18, item          # подпись короткая, иначе кнопка обрежет её
+        assert kazakh.canon(command), command
+    for item in i18n.LISTS["ru"]["chips"]:
+        label, _, command = item.partition("::")
+        assert command and len(label) <= 18, item
+    assert len(i18n.LISTS["ru"]["chips"]) == len(i18n.LISTS["kk"]["chips"]) == 6

@@ -48,10 +48,21 @@ def test_pick_openrouter_takes_free_chat_model():
     assert cloud_ai.pick_model("openrouter", ids) == "meta-llama/llama-3.3-70b-instruct:free"
 
 
-def test_pick_nvidia_skips_embedding_models():
+def test_pick_nvidia_skips_embedding_and_reasoning_models():
+    """Выбираем быструю разговорную модель: «думающие» (reasoning, gpt-oss) тратят лимит токенов на рассуждения."""
     ids = ["nvidia/nv-embedqa-e5-v5", "nvidia/llama-3.2-nv-rerankqa", "meta/llama-3.1-8b-instruct",
-           "openai/gpt-oss-20b"]
-    assert cloud_ai.pick_model("nvidia", ids) == "openai/gpt-oss-20b"
+           "openai/gpt-oss-20b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"]
+    assert cloud_ai.pick_model("nvidia", ids) == "meta/llama-3.1-8b-instruct"
+
+
+def test_pick_nvidia_does_not_choose_the_reasoning_model_from_the_bug_report():
+    """Из kar.log: KAR выбрала nemotron-...-reasoning, из-за чего «2+2» давало «Жауап бос шықты»."""
+    ids = ["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "meta/llama-3.3-70b-instruct"]
+    assert cloud_ai.pick_model("nvidia", ids) == "meta/llama-3.3-70b-instruct"
+
+
+def test_pick_nvidia_uses_a_reasoning_model_only_when_nothing_else_exists():
+    assert cloud_ai.pick_model("nvidia", ["openai/gpt-oss-20b"]) == "openai/gpt-oss-20b"
 
 
 def test_pick_deepseek_and_openai():
@@ -191,3 +202,161 @@ def test_make_brain_from_config():
     assert cloud_ai.make_brain({"ai_key": "nvapi-x"}).kind == "nvidia"
     assert cloud_ai.make_brain({"ai_key": "sk-ant-x"}) is None          # Claude обслуживает ai.py
     assert cloud_ai.make_brain({"ai_base_url": "localhost:1234"}).available   # свой сервер без ключа
+
+
+# ------------------------------------------------------------------ пустые ответы и таймауты
+class _Resp:
+    def __init__(self, data):
+        self.data = json.dumps(data).encode("utf-8")
+
+    def read(self):
+        return self.data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _cloud_with(replies):
+    """Cloud, у которого вместо сети — заранее заданные ответы (или исключения)."""
+    calls = []
+
+    def opener(req, timeout=None):
+        calls.append(json.loads(req.data.decode("utf-8")) if req.data else None)
+        item = replies.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _Resp(item)
+    c = Cloud("nvapi-x", model="meta/llama-3.1-8b-instruct", opener=opener)
+    c.calls = calls
+    return c
+
+
+def _answer(content, **extra):
+    return {"choices": [{"message": {"content": content, **extra}, "finish_reason": extra.pop("finish", "stop")}]}
+
+
+def test_empty_answer_of_a_thinking_model_is_retried_with_a_bigger_token_limit():
+    thinking = {"choices": [{"message": {"content": None, "reasoning_content": "думаю…"}, "finish_reason": "length"}]}
+    c = _cloud_with([thinking, _answer("4")])
+    assert c.ask("2+2") == "4"
+    assert [call["max_tokens"] for call in c.calls] == [300, 1200]
+
+
+def test_really_empty_answer_still_reports_empty():
+    c = _cloud_with([{"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}])
+    with pytest.raises(CloudError) as e:
+        c.ask("2+2")
+    assert e.value.key == "ai_empty"
+
+
+def test_timeout_is_not_reported_as_no_internet():
+    import socket
+    import urllib.error
+    for error in (TimeoutError("timed out"), urllib.error.URLError(socket.timeout("timed out"))):
+        with pytest.raises(CloudError) as e:
+            _cloud_with([error]).ask("hello")
+        assert e.value.key == "ai_timeout"
+
+
+def test_real_connection_failure_is_still_reported_as_connection_problem():
+    import urllib.error
+    with pytest.raises(CloudError) as e:
+        _cloud_with([urllib.error.URLError(ConnectionRefusedError("refused"))]).ask("hello")
+    assert e.value.key == "ai_conn"
+
+
+# ------------------------------------------------------------------ модель не сработала → пробуем следующую
+def _http_error(code, body=b"{}"):
+    import io
+    import urllib.error
+    return urllib.error.HTTPError("https://x", code, "err", {}, io.BytesIO(body))
+
+
+def _auto_cloud(replies, models):
+    """Cloud без заданной модели: список моделей и ответы чата подменены."""
+    calls = []
+
+    def opener(req, timeout=None):
+        if req.data is None:                                     # GET /models
+            return _Resp({"data": [{"id": m} for m in models]})
+        calls.append(json.loads(req.data.decode("utf-8"))["model"])
+        item = replies.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _Resp(item)
+    c = Cloud("nvapi-x", opener=opener)
+    c.calls = calls
+    return c
+
+
+def test_server_error_for_an_auto_picked_model_switches_to_the_next_model():
+    models = ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3", "qwen/qwen2-7b-instruct"]
+    c = _auto_cloud([_http_error(500), _answer("4")], models)
+    assert c.ask("2+2") == "4"
+    assert c.calls == ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3"]
+
+
+def test_bad_model_is_remembered_for_the_next_questions():
+    models = ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3"]
+    c = _auto_cloud([_http_error(500), _answer("a"), _answer("b")], models)
+    c.ask("один")
+    c.ask("два")
+    assert c.calls == ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3",
+                       "mistralai/mistral-7b-instruct-v0.3"]
+
+
+def test_gives_up_after_three_models_and_reports_server_error():
+    models = ["a/llama-3-instruct", "b/mistral-instruct", "c/qwen-instruct", "d/gemma-it"]
+    c = _auto_cloud([_http_error(500), _http_error(502), _http_error(503)], models)
+    with pytest.raises(CloudError) as e:
+        c.ask("hello")
+    assert e.value.key == "ai_status" and len(c.calls) == 3
+
+
+def test_user_chosen_model_is_never_replaced():
+    c = _cloud_with([_http_error(500)])
+    with pytest.raises(CloudError) as e:
+        c.ask("hello")
+    assert e.value.key == "ai_status" and len(c.calls) == 1
+
+
+def test_rate_limit_and_auth_errors_do_not_switch_models():
+    models = ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3"]
+    for code, key in ((429, "ai_rate"), (401, "ai_auth")):
+        c = _auto_cloud([_http_error(code)], models)
+        with pytest.raises(CloudError) as e:
+            c.ask("hello")
+        assert e.value.key == key and len(c.calls) == 1
+
+
+# ------------------------------------------------------------------ скорость: средние модели, таймаут → другая модель
+def test_nvidia_prefers_a_mid_sized_model_over_huge_and_tiny_ones():
+    ids = ["meta/llama-3.1-405b-instruct", "meta/llama-3.1-70b-instruct", "meta/llama-3.1-8b-instruct",
+           "meta/llama-3.2-1b-instruct"]
+    assert cloud_ai.pick_model("nvidia", ids) == "meta/llama-3.1-8b-instruct"
+
+
+def test_size_is_read_from_the_name():
+    assert cloud_ai._size_b("meta/llama-3.1-8b-instruct") == 8
+    assert cloud_ai._size_b("qwen/qwen2.5-coder-32b-instruct") == 32
+    assert cloud_ai._size_b("nvidia/nemotron-mini-4b-instruct") == 4
+    assert cloud_ai._size_b("mistralai/mixtral-8x7b-instruct-v0.1") == 7
+    assert cloud_ai._size_b("google/gemma-it") is None
+
+
+def test_timeout_of_an_auto_picked_model_switches_to_another_once():
+    models = ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3"]
+    c = _auto_cloud([TimeoutError("timed out"), _answer("4")], models)
+    assert c.ask("2+2") == "4"
+    assert len(c.calls) == 2 and c.calls[0] != c.calls[1]
+
+
+def test_second_timeout_is_reported_not_retried_forever():
+    models = ["meta/llama-3.1-8b-instruct", "mistralai/mistral-7b-instruct-v0.3"]
+    c = _auto_cloud([TimeoutError("timed out"), TimeoutError("timed out")], models)
+    with pytest.raises(CloudError) as e:
+        c.ask("hello")
+    assert e.value.key == "ai_timeout" and len(c.calls) == 2

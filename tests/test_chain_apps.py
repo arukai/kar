@@ -27,6 +27,8 @@ def chain(actions, monkeypatch):
                         lambda h: log["titles"].pop(0) if len(log["titles"]) > 1 else log["titles"][0])
     monkeypatch.setattr(automation, "find_window", lambda kw: 111)
     monkeypatch.setattr(automation, "refocus", lambda ctx, timeout=6: log["focused"].append(ctx) or 111)
+    monkeypatch.setattr(automation, "foreground_belongs_to", lambda h: True)   # фокус у нужной программы
+    monkeypatch.setattr(automation, "_word_app", lambda create=True: (_ for _ in ()).throw(OSError("COM в тестах выключен")))
     monkeypatch.setattr(automation, "spotify_press_play", lambda timeout=14.0: log.__setitem__("play", log["play"] + 1) or True)
     monkeypatch.setattr(automation, "app_path",
                         lambda exe: r"C:\Office\WINWORD.EXE" if exe == "winword.exe" else None)
@@ -142,3 +144,78 @@ def test_single_phrase_spotify(chain, phrase, play):
 def test_unknown_app_then_typing_goes_to_its_new_window(chain):
     run(chain, "открой калькулятор2 и напиши привет")
     assert 111 in chain.log["focused"] and chain.log["typed"] == ["привет"]
+
+
+# ---------------------------------------------------------------- Word через COM: текст не зависит от фокуса окна
+class FakeWord:
+    """Подмена Word.Application: записывает вызовы."""
+    def __init__(self):
+        self.calls, self.Visible = [], None
+        self.Documents = self
+        self.Selection = self
+
+    def Add(self):
+        self.calls.append("Documents.Add")
+
+    def Activate(self):
+        self.calls.append("Activate")
+
+    def TypeText(self, text):
+        self.calls.append(("TypeText", text))
+
+    def TypeParagraph(self):
+        self.calls.append("TypeParagraph")
+
+
+def test_word_com_open_creates_a_blank_document_and_shows_word():
+    word = FakeWord()
+    assert automation.word_com_open(app_factory=lambda: word) is word
+    assert word.Visible is True and "Documents.Add" in word.calls
+
+
+def test_word_com_types_text_and_paragraphs():
+    word = FakeWord()
+    automation.word_com_type("Привет, мир\nвторая строка", app_factory=lambda: word)
+    assert word.calls == [("TypeText", "Привет, мир"), "TypeParagraph", ("TypeText", "вторая строка")]
+
+
+def test_chain_uses_com_for_word_and_never_touches_keyboard_or_focus(chain, monkeypatch):
+    word = FakeWord()
+    monkeypatch.setattr(automation, "_word_app", lambda create=True: word)
+    chain._orig = chain._raw = "открой ворд и напиши Привет, Мир"   # как после handle(): исходная фраза запомнена
+    r = run(chain, "открой ворд и напиши Привет, Мир")
+    assert ("TypeText", "Привет, Мир") in word.calls
+    assert chain.log["typed"] == [] and chain.log["popen"] == [] and chain.log["keys"] == []
+    assert "Привет, Мир" in r.text
+
+
+def test_when_com_fails_chain_falls_back_to_launching_word(chain, monkeypatch):
+    def broken(create=True):
+        raise OSError("Word не зарегистрирован")
+    monkeypatch.setattr(automation, "_word_app", broken)
+    run(chain, "открой ворд и напиши привет")
+    assert chain.log["popen"] == [[r"C:\Office\WINWORD.EXE", "/w"]] and chain.log["typed"] == ["привет"]
+
+
+def test_com_can_be_switched_off_in_config(chain, monkeypatch):
+    word = FakeWord()
+    monkeypatch.setattr(automation, "_word_app", lambda create=True: word)
+    chain.cfg["word_via_com"] = False
+    run(chain, "открой ворд и напиши привет")
+    assert word.calls == [] and chain.log["typed"] == ["привет"]
+
+
+def test_com_typing_failure_is_reported_and_nothing_is_typed_elsewhere(chain, monkeypatch):
+    word = FakeWord()
+    word.TypeText = lambda text: (_ for _ in ()).throw(RuntimeError("Word занят"))
+    monkeypatch.setattr(automation, "_word_app", lambda create=True: word)
+    r = run(chain, "открой ворд и напиши привет")
+    assert chain.log["typed"] == [] and r.action == "fail"
+
+
+def test_no_typing_into_a_foreign_window_when_focus_is_elsewhere(chain, monkeypatch):
+    """Именно эта ошибка была на Windows: Word открылся, а текст ушёл в браузер."""
+    monkeypatch.setattr(automation, "_word_app", lambda create=True: (_ for _ in ()).throw(OSError("нет COM")))
+    monkeypatch.setattr(automation, "foreground_belongs_to", lambda hwnd: False)
+    r = run(chain, "открой ворд и напиши привет")
+    assert chain.log["typed"] == [] and r.action == "fail"

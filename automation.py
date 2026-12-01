@@ -1,6 +1,7 @@
 """Печать текста и цепочки действий в окнах: «открой телеграм, первый чат, напиши привет»."""
 import ctypes
 import logging
+import ntpath
 import os
 import re
 import time
@@ -35,17 +36,38 @@ class INPUT(ctypes.Structure):
 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
 
 
+VK_SPACE, VK_RETURN = 0x20, 0x0D
+# настоящие клавиши для символов, которые некоторые программы неверно принимают как «юникод-символ»
+REAL_KEYS = {" ": (VK_SPACE, 0x39), "\n": (VK_RETURN, 0x1C), "\r": (VK_RETURN, 0x1C)}
+
+
+def _send(*inputs):
+    arr = (INPUT * len(inputs))(*inputs)
+    u.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def _key(vk, scan, up=False):
+    return INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(vk, scan, KEYEVENTF_KEYUP if up else 0, 0, 0)))
+
+
+def _unicode_key(code, up=False):
+    flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
+    return INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, code, flags, 0, 0)))
+
+
 def type_text(text, delay=0.012):
-    """Печатает любой текст (в т.ч. русский) в активное окно — независимо от раскладки клавиатуры."""
+    """Печатает любой текст (в т.ч. русский) в активное окно — независимо от раскладки клавиатуры.
+    Буквы и знаки идут как юникод-символы, а пробел и Enter — настоящими клавишами: так пробел не превращается
+    в «+» или другой знак в программах, которые по-своему разбирают юникод-ввод."""
+    log.info("Печать (%d симв.): %r", len(text), text if len(text) <= 120 else text[:120] + "…")
     for ch in text:
-        if ch == "\n":
-            ch = "\r"
-        for unit in ch.encode("utf-16-le").decode("utf-16-le"):
-            code = ord(unit)
-            down = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)))
-            up = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)))
-            arr = (INPUT * 2)(down, up)
-            u.SendInput(2, arr, ctypes.sizeof(INPUT))
+        if ch in REAL_KEYS:
+            vk, scan = REAL_KEYS[ch]
+            _send(_key(vk, scan), _key(vk, scan, up=True))
+        else:
+            for unit in ch.encode("utf-16-le").decode("utf-16-le"):
+                code = ord(unit)
+                _send(_unicode_key(code), _unicode_key(code, up=True))
         time.sleep(delay)
 
 
@@ -504,24 +526,89 @@ _SHELL_TITLES = {"program manager", "settings", "параметры", "microsoft
 def wait_new_window(before, timeout=20.0, process=None):
     """Ждёт окно, которого не было в `before` (только что запущенная программа), и делает его активным.
     process — имена exe: тогда подходят только окна этих процессов (Word уже мог быть открыт).
-    Возвращает hwnd или None."""
+    Не сдаётся, если окно появилось, но фокус сразу не дался (заставка Word исчезает, окно ещё грузится):
+    пробует снова до конца времени. Возвращает hwnd или None."""
     end = time.time() + timeout
     names = {n.lower() for n in process} if process else None
+    seen = {}                                   # что видели, — для журнала, если не дождались
     while time.time() < end:
         fresh = [h for h in snapshot_windows() - set(before)
                  if window_title(h).strip().lower() not in _SHELL_TITLES]
+        for h in fresh:
+            seen[h] = (window_title(h), ntpath.basename(window_exe(h) or ""))
         if names:
-            fresh = [h for h in fresh if os.path.basename(window_exe(h) or "").lower() in names]
-        if fresh:
-            hwnd = max(fresh, key=_area)
-            time.sleep(0.6)  # даём окну дорисоваться
-            return hwnd if (is_foreground(hwnd) or focus(hwnd)) else None
+            fresh = [h for h in fresh if ntpath.basename(window_exe(h) or "").lower() in names]
+        for hwnd in sorted(fresh, key=_area, reverse=True):
+            if not u.IsWindow(hwnd):            # заставка уже закрылась
+                continue
+            time.sleep(0.6)                     # даём окну дорисоваться
+            if is_foreground(hwnd) or focus(hwnd):
+                return hwnd
+            log.info("Окно %r найдено, но фокус не получен; жду и пробую снова", seen.get(hwnd))
         time.sleep(0.4)
+    log.info("Новое окно не дождались за %.0f с. Видели новые окна: %s", timeout, list(seen.values())[:10])
     return None
+
+
+# ---------------- Word через COM: текст попадает в документ, даже если фокус у другого окна ----------------
+
+WORD_COM = "word-com"   # маркер контекста цепочки: с Word работаем через COM, а не через окно и клавиатуру
+
+
+def _word_app(create=True):
+    """Запущенный Word (GetActiveObject) или новый (CreateObject). Нужен установленный настольный Word."""
+    import comtypes.client
+    try:
+        return comtypes.client.GetActiveObject("Word.Application", dynamic=True)
+    except Exception:
+        if not create:
+            raise
+        return comtypes.client.CreateObject("Word.Application", dynamic=True)
+
+
+def word_com_open(app_factory=None):
+    """Открывает Word (или берёт уже запущенный) и создаёт новый пустой документ."""
+    app = (app_factory or _word_app)()
+    app.Visible = True
+    app.Documents.Add()
+    try:
+        app.Activate()   # вывести вперёд; если Windows не даст — ничего страшного: текст пишется через COM
+    except Exception:
+        log.info("Word.Activate не сработал (не страшно)")
+    return app
+
+
+def word_com_type(text, app_factory=None):
+    """Печатает текст в текущую позицию курсора активного документа Word. Не зависит от того, какое окно в фокусе."""
+    app = (app_factory or (lambda: _word_app(create=False)))()
+    selection = app.Selection
+    for i, part in enumerate(text.replace("\r\n", "\n").split("\n")):
+        if i:
+            selection.TypeParagraph()
+        if part:
+            selection.TypeText(part)
+    log.info("Word (COM): напечатано %d симв.", len(text))
+
+
+def same_process(h1, h2):
+    """Окна принадлежат одной программе (процессу)?"""
+    p1, p2 = wintypes.DWORD(), wintypes.DWORD()
+    u.GetWindowThreadProcessId(h1, ctypes.byref(p1))
+    u.GetWindowThreadProcessId(h2, ctypes.byref(p2))
+    return bool(p1.value) and p1.value == p2.value
+
+
+def foreground_belongs_to(hwnd):
+    """Активное сейчас окно принадлежит той же программе, что и hwnd? Проверка перед печатью:
+    лучше отказаться, чем напечатать в чужое окно."""
+    fg = u.GetForegroundWindow()
+    return bool(fg) and (fg == hwnd or same_process(fg, hwnd))
 
 
 def refocus(context, timeout=6.0):
     """Вернуть фокус окну шага: context — hwnd (число) или слова заголовка/процесса."""
+    if context == WORD_COM:
+        return context                       # работаем через COM: фокус не нужен
     if isinstance(context, int):
         if not u.IsWindow(context):
             return None

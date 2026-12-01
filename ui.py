@@ -6,9 +6,10 @@ import threading
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
+                               QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider,
-                               QSpinBox, QTextBrowser, QVBoxLayout, QWidget)
+                               QSizePolicy, QSpinBox, QTextBrowser, QVBoxLayout, QWidget)
 
 import datetime
 
@@ -24,19 +25,19 @@ STYLE = f"""
 QWidget {{ font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 13px; color: #0f172a; }}
 QDialog, QMainWindow, #root {{ background: #ffffff; }}
 #header {{ background: {NAVY}; color: #ffffff; font-weight: bold; font-size: 14px; padding: 10px 16px; }}
-#nav {{ background: #e2e8f0; border: 1px solid #cbd5e1; border-radius: 4px; }}
+#nav {{ background: #eef2f7; border: 1px solid #dbe3ee; border-radius: 8px; }}
 #nav QPushButton {{ background: transparent; border: 0; padding: 8px 12px; font-weight: bold; color: {NAVY};
                     font-size: 12px; }}
 #nav QPushButton:hover {{ color: {BLUE}; }}
 #navsep {{ color: #94a3b8; }}
-#panel {{ background: #ffffff; border: 1px solid #cbd5e1; }}
+#panel {{ background: #ffffff; border: 1px solid #dbe3ee; border-radius: 10px; }}
 #inner {{ background: #ffffff; }}
 QScrollArea {{ background: #ffffff; }}
 #paneltitle {{ font-weight: bold; font-size: 12px; }}
 #stream {{ color: #475569; font-style: italic; font-size: 12px; }}
 #hint {{ color: {BLUE}; font-weight: bold; font-size: 12px; }}
 QLineEdit, QComboBox, QSpinBox {{ background: #ffffff; border: 1px solid #cbd5e1; padding: 5px 8px;
-                                  border-radius: 3px; }}
+                                  border-radius: 6px; }}
 QLineEdit:focus, QComboBox:focus {{ border: 1px solid {BLUE}; }}
 QSlider::groove:horizontal {{ height: 4px; background: #cbd5e1; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {BLUE}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
@@ -47,6 +48,11 @@ QProgressBar::chunk {{ background: #38bdf8; border-radius: 3px; }}
 #note {{ color: #64748b; font-size: 11px; }}
 #cancel {{ background: #94a3b8; color: #ffffff; border: 0; padding: 9px 18px; font-weight: bold; }}
 #save {{ background: {BLUE}; color: #ffffff; border: 0; padding: 9px 18px; font-weight: bold; }}
+#chip {{ background: #eff6ff; color: {BLUE}; border: 1px solid #bfdbfe; border-radius: 12px; padding: 4px 10px;
+         font-size: 11px; }}
+#chip:hover {{ background: #dbeafe; border: 1px solid {BLUE}; }}
+#send {{ background: {BLUE}; color: #ffffff; border: 0; border-radius: 6px; padding: 7px 16px; font-weight: bold; }}
+#send:hover {{ background: #1d4ed8; }}
 #cancel:hover {{ background: #64748b; }}
 #save:hover {{ background: #1d4ed8; }}
 """
@@ -163,7 +169,7 @@ class Bubble(QFrame):
         self.setObjectName("bubble_user" if user else "bubble_bot")
         bg, border, title = ("#dbeafe", "#93c5fd", "#1d4ed8") if user else ("#dcfce7", "#86efac", "#047857")
         self.setStyleSheet(f"#{self.objectName()} {{ background: {bg}; border: 1px solid {border}; "
-                           f"border-radius: 6px; }} #{self.objectName()} QLabel {{ background: transparent; }}")
+                           f"border-radius: 12px; }} #{self.objectName()} QLabel {{ background: transparent; }}")
         self.title = QLabel()
         self.title.setStyleSheet(f"color: {title}; font-weight: bold; font-size: 11px;")
         body = QLabel("«" + text + "»")
@@ -224,7 +230,7 @@ def color_button(text, color, tip=""):
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setToolTip(tip)
     btn.setStyleSheet(f"QPushButton {{ background: {color}; color: white; border: 3px solid {color}; "
-                      f"border-radius: 3px; font-weight: bold; font-size: 13px; }}"
+                      f"border-radius: 8px; font-weight: bold; font-size: 13px; }}"
                       f"QPushButton:hover {{ border: 3px solid rgba(15, 23, 42, 0.35); }}"
                       f"QPushButton[armed=\"true\"] {{ border: 3px solid {NAVY}; }}")
     return btn
@@ -281,13 +287,39 @@ class MainWindow(QWidget):
         self.input = QLineEdit()
         self.input.setContentsMargins(0, 0, 0, 0)
         self.input.returnPressed.connect(self.send_text)
+        self.send_btn = QPushButton()
+        self.send_btn.setObjectName("send")
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.clicked.connect(self.send_text)
         input_row = QHBoxLayout()
         input_row.setContentsMargins(14, 0, 14, 0)
-        input_row.addWidget(self.input)
+        input_row.setSpacing(8)
+        input_row.addWidget(self.input, 1)
+        input_row.addWidget(self.send_btn)
+        # примеры команд: щёлкнули — выполнилось (помогают понять, что KAR умеет)
+        self.try_label = QLabel()
+        self.try_label.setObjectName("note")
+        self.chips = []
+        chips_grid = QGridLayout()
+        chips_grid.setContentsMargins(14, 0, 14, 0)
+        chips_grid.setSpacing(6)
+        for i in range(6):
+            chip = QPushButton()
+            chip.setObjectName("chip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)  # длинный текст обрезается
+            chip.clicked.connect(lambda _=False, b=chip: self.engine.text_command(b.property("cmd")))
+            chips_grid.addWidget(chip, i // 3, i % 3)
+            self.chips.append(chip)
         left_lay.addWidget(self.chat_title)
         left_lay.addWidget(self.chat, 1)
         left_lay.addWidget(self.stream)
         left_lay.addLayout(input_row)
+        try_row = QHBoxLayout()
+        try_row.setContentsMargins(14, 0, 14, 0)
+        try_row.addWidget(self.try_label)
+        left_lay.addLayout(try_row)
+        left_lay.addLayout(chips_grid)
 
         # правая панель: волна + микрофон
         right = QFrame()
@@ -364,6 +396,13 @@ class MainWindow(QWidget):
         self.btn_stop.setText(t("ui_btn_stop"))
         self.wave.caption = t("ui_wave")
         self.input.setPlaceholderText(t("ui_type_hint"))
+        self.send_btn.setText(t("ui_send"))
+        self.try_label.setText(t("ui_try"))
+        for chip, item in zip(self.chips, i18n.lst("chips")):
+            label, _, command = item.partition("::")     # «подпись::команда»: подпись короткая, команда полная
+            chip.setText(label)
+            chip.setToolTip(command or label)
+            chip.setProperty("cmd", command or label)
         self.on_partial("")
         self.on_state(self.state)
 
@@ -507,6 +546,10 @@ class SettingsDialog(QDialog):
         self.gain, row = _slider(10, 400, int(float(cfg.get("mic_gain", 1.0)) * 100), lambda v: f"×{v / 100:.1f}",
                                  lambda v: engine.set_mic_tuning(gain=v / 100))
         body.addLayout(row)
+        self.agc = QCheckBox(t("ui_set_autogain"))
+        self.agc.setChecked(bool(cfg.get("mic_auto_gain", True)))
+        self.agc.toggled.connect(lambda on: engine.set_mic_tuning(auto=on))
+        body.addWidget(self.agc)
         body.addWidget(_setting_label(t("ui_set_sens")))
         self.sens, row = _slider(0, 100, int(cfg.get("mic_sensitivity", 100)), lambda v: f"{v}%",
                                  lambda v: engine.set_mic_tuning(sensitivity=v))
@@ -587,6 +630,14 @@ class SettingsDialog(QDialog):
         self.wake.setChecked(bool(cfg.get("use_wake_word", True)))
         body.addWidget(self.google)
         body.addWidget(self.wake)
+        self.barge = QCheckBox(t("ui_set_barge"))
+        self.barge.setChecked(bool(cfg.get("barge_in_enabled", False)))
+        self.autoplay = QCheckBox(t("ui_set_autoplay"))
+        self.autoplay.setChecked(bool(cfg.get("spotify_autoplay", True)))
+        self.breaks = QCheckBox(t("ui_set_breaks"))
+        self.breaks.setChecked(bool(cfg.get("health_breaks", True)))
+        for box in (self.barge, self.autoplay, self.breaks):
+            body.addWidget(box)
         self.autostart = QCheckBox(t("ui_set_autostart"))
         self.autostart.setChecked(engine.autostart_enabled())
         self._autostart_was = self.autostart.isChecked()
@@ -690,6 +741,7 @@ class SettingsDialog(QDialog):
             "mic_device": self.mic.currentData(),
             "mic_gain": round(self.gain.value() / 100, 2),
             "mic_sensitivity": self.sens.value(),
+            "mic_auto_gain": self.agc.isChecked(),
             "voice_speed": self.speed.value(),
             "voice_volume": self.volume.value(),
             "tts_engine": "edge" if self.r_edge.isChecked() else "sapi",
@@ -697,6 +749,9 @@ class SettingsDialog(QDialog):
             "city": self.city.text().strip() or self.cfg.get("city", ""),
             "use_google_stt": self.google.isChecked(),
             "use_wake_word": self.wake.isChecked(),
+            "barge_in_enabled": self.barge.isChecked(),
+            "spotify_autoplay": self.autoplay.isChecked(),
+            "health_breaks": self.breaks.isChecked(),
             "ai_key": self.ai_key.text().strip(),
             "ai_route": self.route.isChecked(),
         })
@@ -707,7 +762,8 @@ class SettingsDialog(QDialog):
 
     def reject(self):  # «Бас тарту»: вернуть микрофон к сохранённым значениям
         self.engine.set_mic_tuning(gain=float(self.cfg.get("mic_gain", 1.0)),
-                                   sensitivity=int(self.cfg.get("mic_sensitivity", 100)))
+                                   sensitivity=int(self.cfg.get("mic_sensitivity", 100)),
+                                   auto=bool(self.cfg.get("mic_auto_gain", True)))
         super().reject()
 
 
@@ -731,6 +787,11 @@ HELP = {
 <tr><td><b>Громкость программы</b></td><td>«сделай спотифай тише», «выключи звук в хроме», «громкость дискорд 30»</td></tr>
 <tr><td><b>Обо мне и диктовка</b></td><td>«запомни, что я учусь в 10 классе», «что ты обо мне знаешь», «включи диктовку» / «стоп диктовка»</td></tr>
 <tr><td><b>Проверки</b></td><td>«проверь интернет», «проверь микрофон»</td></tr>
+<tr><td><b>Word и Spotify</b></td><td>«открой ворд и напиши привет», «открой спотифай и найди песню люблю», «открой спотифай и включи песню люблю»</td></tr>
+<tr><td><b>Сведения о ПК</b></td><td>«сколько заряда», «сколько места на диске D», «сколько оперативной памяти», «какой у меня ip»</td></tr>
+<tr><td><b>Система</b></td><td>«включи тёмную тему», «включи вайфай», «выключи блютуз», «извлеки флешку», «открой настройки блютуз», «включи игровой режим»</td></tr>
+<tr><td><b>Окна и снимки</b></td><td>«прижми окно влево», «разверни окно», «верни потерянные окна», «скриншот области», «запиши экран»</td></tr>
+<tr><td><b>Обслуживание</b></td><td>«освободи место» (потом «да»), «что запускается с windows», «убери дискорд из автозапуска», «обнови программы»</td></tr>
 </table>
 <p>Ключ ИИ (Gemini, NVIDIA, OpenRouter и др.) в настройках позволяет говорить свободно: KAR сама поймёт, команда это или вопрос.</p>
 <p>Остановить речь: «стоп» или кнопка «Остановить». Остальные вопросы KAR передаёт нейросети (Ollama или Claude) либо открывает поиск.</p>""",
@@ -753,6 +814,9 @@ HELP = {
 <tr><td><b>Бағдарлама дыбысы</b></td><td>«Spotify дыбысын азайт», «хромның дыбысын өшір», «Discord дыбыс 30»</td></tr>
 <tr><td><b>Мен туралы, диктовка</b></td><td>«мен 10 сыныпта оқимын деп есте сақта», «мен туралы не білесің», «диктовканы қос» / «диктовканы тоқтат»</td></tr>
 <tr><td><b>Тексеру</b></td><td>«интернетті тексер», «микрофонды тексер»</td></tr>
+<tr><td><b>Word және Spotify</b></td><td>«Word ашып сәлем деп жаз», «спотифайды ашып махаббат әнін ізде», «Spotify ашып Люблю әнін қос»</td></tr>
+<tr><td><b>Компьютер туралы</b></td><td>«батарея заряды қанша», «диск бос орын қанша», «жедел жады қанша»</td></tr>
+<tr><td><b>Жүйе</b></td><td>«қараңғы тема қос», «жарық тема қос», «wifi қос», «bluetooth өшір», «флешканы шығар», «ойын режимін қос», «дискіні тазала»</td></tr>
 </table>
 <p>Баптауларға ЖИ кілтін (Gemini, NVIDIA, OpenRouter т.б.) енгізсеңіз, еркін сөйлей аласыз: KAR команда ма, сұрақ па — өзі түсінеді.</p>
 <p>Сөйлеуді тоқтату: «тоқта» немесе «Тоқтату» батырмасы. Қалған сұрақтарды KAR нейрожеліге (Ollama не Claude) береді немесе іздеуді ашады.

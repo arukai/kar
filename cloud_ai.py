@@ -11,6 +11,7 @@ import datetime
 import json
 import logging
 import re
+import socket
 import urllib.error
 import urllib.request
 
@@ -80,6 +81,9 @@ _NOT_CHAT = re.compile(r"embed|rerank|guard|safety|reward|moderation|tts|whisper
                        r"audio|speech|dall|clip|parse|ocr|imagen|veo|robotics|aqa|learnlm", re.I)
 
 
+# «думающие» модели сначала рассуждают и тратят на это весь лимит токенов, а ответ приходит пустым
+_REASONING = re.compile(r"reason|think|(?:^|[-/])r1\b|qwq|gpt-oss|(?:^|[-/])o[134](?:$|-)", re.I)
+
 _CHATTY = re.compile(r"instruct|chat|-it\b|gpt|llama|gemma|mistral|qwen|nemotron|deepseek|claude|gemini|phi|command|"
                      r"glm|granite|smol", re.I)
 
@@ -89,13 +93,30 @@ def _version(model_id):
     return tuple(float(n) for n in nums[:3])
 
 
-def pick_model(kind, ids):
+def _size_b(model_id):
+    """Размер модели в миллиардах параметров по названию («llama-3.1-8b-instruct» → 8) или None."""
+    m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])", model_id.lower())
+    return float(m.group(1)) if m else None
+
+
+def _speed_rank(model_id):
+    """Для разговора лучше всего средние модели (7–35 млрд): умные и быстрые; огромные отвечают долго, крошечные глупо."""
+    size = _size_b(model_id)
+    if size is None:
+        return (1, 0)
+    return (0, size) if 7 <= size <= 35 else (1, abs(size - 20))
+
+
+def pick_model(kind, ids, exclude=()):
     """Подходящая для разговора модель из списка или None. Названия моделей часто меняются, поэтому
-    ищем по шаблонам, а не по точным именам."""
+    ищем по шаблонам, а не по точным именам. exclude — модели, которые уже не сработали в этом сеансе."""
     ids = [re.sub(r"^models/", "", i) for i in ids]
+    ids = [i for i in ids if i not in exclude]
     chat = [i for i in ids if not _NOT_CHAT.search(i)]
     if not chat:
         return None
+    fast = [i for i in chat if not _REASONING.search(i)]
+    chat = fast or chat  # «думающие» модели берём только если других нет
     if kind == "google":
         flash = [i for i in chat if re.search(r"gemini-[\d.]+-flash", i)
                  and not re.search(r"lite|thinking|preview|exp|live|8b", i)]
@@ -109,11 +130,11 @@ def pick_model(kind, ids):
                     return i
         return chat[0] if not free else free[0]
     if kind == "nvidia":
-        for pattern in (r"gpt-oss-20b", r"llama-3\.[123].*instruct", r"nemotron.*(nano|bolt)", r"qwen.*instruct",
-                        r"mistral.*instruct", r"instruct|chat|-it\b|gpt-oss|llama|gemma|mistral|qwen|nemotron"):
-            for i in chat:
-                if re.search(pattern, i, re.I):
-                    return i
+        for pattern in (r"llama-3\.[123].*instruct", r"mistral.*instruct", r"qwen.*instruct", r"gemma.*-it\b",
+                        r"instruct|chat|-it\b|llama|gemma|mistral|qwen|nemotron"):
+            matches = [i for i in chat if re.search(pattern, i, re.I)]
+            if matches:
+                return min(matches, key=_speed_rank)
         return chat[0]
     if kind == "deepseek":
         return "deepseek-chat" if "deepseek-chat" in chat else next((i for i in chat if i.startswith("deepseek-")), chat[0])
@@ -193,6 +214,8 @@ class Cloud:
             raise ValueError("Ключ Claude обслуживает ai.py")
         self.base = normalize_base(base_url) if self.kind == "custom" else (PROVIDERS[self.kind][1] if self.kind else "")
         self.model = model
+        self._explicit = bool(model)   # модель задал пользователь: её не подменяем
+        self._bad = set()              # выбранные автоматически модели, которые не сработали
         self.history = []
         self._open = opener or urllib.request.urlopen
         self.timeout = timeout
@@ -232,6 +255,10 @@ class Cloud:
                 raise CloudError("ai_model", detail)
             raise CloudError("ai_status", detail)
         except (urllib.error.URLError, TimeoutError, OSError) as e:
+            log.info("%s: нет ответа от сервера: %r", self.name, e)
+            reason = getattr(e, "reason", e)
+            if isinstance(e, TimeoutError) or isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(e):
+                raise CloudError("ai_timeout", str(e))  # сервер жив, но отвечает слишком долго — не «проверьте интернет»
             raise CloudError("ai_conn", str(e))
         except ValueError as e:
             raise CloudError("ai_status", str(e))
@@ -244,14 +271,14 @@ class Cloud:
 
     def ensure_model(self):
         if not self.model:
-            self.model = pick_model(self.kind, self.models())
+            self.model = pick_model(self.kind, self.models(), exclude=self._bad)
             if not self.model:
                 raise CloudError("ai_model", "в списке нет подходящей модели")
             log.info("%s: выбрана модель %s", self.name, self.model)
         return self.model
 
     def _chat(self, system, messages, max_tokens=300, temperature=0.5):
-        for attempt in (0, 1):
+        for attempt in range(3):
             self.ensure_model()
             try:
                 reply = self._request("/chat/completions", {
@@ -259,14 +286,32 @@ class Cloud:
                     "messages": [{"role": "system", "content": system}] + messages})
                 break
             except CloudError as e:
-                if e.key == "ai_model" and attempt == 0 and not getattr(self, "_model_fixed", False):
-                    self._ids, self.model, self._model_fixed = None, "", True  # модель убрали — выберем другую
+                # убрали модель (404) — один раз выбираем другую; сервер отвечает ошибкой для автоматически выбранной
+                # модели (в каталоге бывают модели, недоступные аккаунту) — пробуем следующую, а не сдаёмся
+                swap = ((e.key == "ai_model" and attempt == 0)
+                        or (e.key == "ai_status" and attempt < 2 and not self._explicit)
+                        or (e.key == "ai_timeout" and attempt == 0 and not self._explicit))   # модель «зависла» — другая
+                if swap and self.model:
+                    if e.key != "ai_model" and not pick_model(self.kind, self.models(), exclude=self._bad | {self.model}):
+                        raise                                    # другой модели нет — честная ошибка сервера
+                    log.info("%s: модель %s не сработала (%s), пробую другую", self.name, self.model, e.key)
+                    self._bad.add(self.model)
+                    self.model, self._explicit = "", False
+                    if e.key == "ai_model":
+                        self._ids = None
                     continue
                 raise
         try:
-            return clean(reply["choices"][0]["message"]["content"])
-        except (KeyError, IndexError, TypeError):
+            choice = reply["choices"][0]
+            message = choice["message"]
+            text = clean(message.get("content"))
+        except (KeyError, IndexError, TypeError, AttributeError):
             raise CloudError("ai_empty")
+        thought = message.get("reasoning_content") or message.get("reasoning")
+        if not text and (choice.get("finish_reason") == "length" or thought) and max_tokens < 1600:
+            log.info("%s: ответ пуст (модель думала, лимит %d токенов), повторяю с большим лимитом", self.name, max_tokens)
+            return self._chat(system, messages, max_tokens=min(max_tokens * 4, 1600), temperature=temperature)
+        return text
 
     def ask(self, question, notes=""):
         """Ответ на вопрос (с памятью о последних репликах)."""

@@ -1170,10 +1170,12 @@ class Actions:
                              self.other_monitor, self.snip, self.record_screen, self.clip}
 
     def handle(self, cmd):
+        original = cmd              # то, что сказали или написали на самом деле
         canon = kazakh.canon(cmd)   # «ютубты аш» → «открой ютуб»
         if canon:
             log.info("Казахская команда %r → %r", cmd, canon)
             cmd = canon
+        self._raw, self._orig = cmd, original   # фраза как есть: для печати нужны заглавные, запятые, «+»
         c = norm(cmd)
         cancel_ensure()  # новая команда — старая проверка «заиграло ли видео» больше не нужна
         if self.awaiting:  # ждали от пользователя время или текст напоминания
@@ -2065,6 +2067,23 @@ class Actions:
         return Reply(line("media_seek", t=media.fmt(target)) if ok else line("media_seek_fail"))
 
     # --- печать и цепочки ---
+    def _restore_typed(self, text):
+        """norm() делает фразу строчной и убирает знаки: «Привет, мир! 2+2» → «привет мир 2 2». Для печати это
+        портит текст, поэтому ищем в исходной фразе кусок, который после norm() равен `text`, и печатаем его.
+        Не нашли однозначно — возвращаем text как есть."""
+        target = norm(text)
+        if not target:
+            return text
+        for source in (getattr(self, "_orig", ""), getattr(self, "_raw", "")):   # сначала то, что сказали, потом команда
+            raw = (source or "").strip()
+            raw = re.sub(r"(?i)\s+(и\s+)?(отправь|отправить|нажми энтер|нажми enter|и энтер)\W*$", "", raw)
+            raw = re.sub(r"(?i)\s+деп\s+(жаз|жазшы|жазып\s+бер)\w*\W*$", "", raw)   # «сәлем деп жаз»
+            for m in re.finditer(r"\S+", raw):      # начало куска — на границе слов, слева направо
+                candidate = raw[m.start():].strip()
+                if norm(candidate) == target:
+                    return candidate
+        return text
+
     def type_cmd(self, c, m):
         """«напиши привет» — печатает в активное окно и жмёт Enter (в чате это отправка)."""
         parsed = automation.parse_type(c)
@@ -2075,6 +2094,7 @@ class Actions:
         sm = re.match(r"^(?:в\s+)?(?:строк\w*\s+)?(?:поисков\w*\s+строк\w*|поиск\w*)\s+(?P<t>.+)$", text)
         if sm:  # «напиши в поиске X» — курсор в поиск, а не слова «в поиске» в текст
             in_search, text = True, sm.group("t").strip()
+        text = self._restore_typed(text)
         title = automation.foreground_title().lower()
         recent_yt = time.time() - self.youtube_opened_at < 120
         if "youtube" in title or (recent_yt and automation.find_window(("youtube",))):
@@ -2131,6 +2151,12 @@ class Actions:
     def _open_document(self, key):
         """Открывает Word (или то, что есть вместо него) с чистым документом и ждёт окно.
         Возвращает (hwnd или None, что сказать вслух)."""
+        if key == "word" and self.cfg.get("word_via_com", True):
+            try:   # надёжнее всего: Word сам принимает текст, фокус окна не нужен
+                automation.word_com_open()
+                return automation.WORD_COM, line("launch", t="Word")
+            except Exception:
+                log.info("Word через COM не открылся, пробую запуском программы", exc_info=True)
         before = automation.snapshot_windows()
         options = []  # (название, команда, процессы окна)
         if key == "word":
@@ -2176,11 +2202,23 @@ class Actions:
             typed = automation.parse_type(s)
             if typed:
                 text, send = typed
+                text = self._restore_typed(text)
+                if context == automation.WORD_COM:      # Word через COM: печатаем в документ напрямую
+                    try:
+                        automation.word_com_type(text)
+                    except Exception:
+                        log.exception("Word (COM): текст не напечатан")
+                        return Reply(" ".join(said + [line("doc_com_fail")]), "fail")
+                    said.append(line("typed", t=text))
+                    continue
                 if context and not automation.refocus(context, timeout=6):
                     # не смогли переключиться — ничего не печатаем, чтобы не написать в чужое окно
                     return Reply(" ".join(said + [line("focus_fail")]))
                 if not context and automation.foreground_is_own():
                     return Reply(" ".join(said + [line("focus_fail")]))
+                if kind == "doc" and isinstance(context, int) and not automation.foreground_belongs_to(context):
+                    log.info("Фокус не у программы документа: печать отменена, чтобы не писать в чужое окно")
+                    return Reply(" ".join(said + [line("focus_fail")]), "fail")
                 if kind == "youtube":
                     youtube_search_in_tab(text)
                     said.append(line("yt", q=text))
@@ -2355,7 +2393,8 @@ class Actions:
 
     def search(self, c, m):
         q = m.group("q")
-        if norm(q) in GENERIC_QUERY:
+        # «найди в гугле» без самого запроса: «в гугле» — не запрос
+        if norm(q) in GENERIC_QUERY or re.fullmatch(r"(в|на) (интернете|гугле|google|сети|ютубе|ютуб|youtube)", norm(q)):
             return Reply(line("ask_query"))
         yt = re.search(r"(на|в) (ютубе|ютуб|youtube)", q)
         if yt:

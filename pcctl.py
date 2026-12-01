@@ -56,12 +56,15 @@ def settings_page(what):
 def human_size(n):
     """Байты → «1,5 ГБ» / «320 МБ» (с запятой, как говорят вслух)."""
     n = float(n)
-    for unit, step in (("ГБ", 1024 ** 3), ("МБ", 1024 ** 2), ("КБ", 1024)):
-        if n >= step:
-            value = n / step
-            text = f"{value:.1f}" if value < 10 else f"{value:.0f}"
-            return text.replace(".", ",").removesuffix(",0") + " " + unit
-    return f"{int(n)} Б"
+    units = ("Б", "КБ", "МБ", "ГБ")
+    value, i = n, 0
+    while i < len(units) - 1 and round(value, 1) >= 1024:  # 1048575 Б — это «1 МБ», а не «1024 КБ»
+        value /= 1024
+        i += 1
+    if i == 0:
+        return f"{int(n)} Б"
+    text = f"{value:.1f}" if value < 10 else f"{value:.0f}"
+    return text.replace(".", ",").removesuffix(",0") + " " + units[i]
 
 
 # ---------------------------------------------------------------- батарея, диск, память, адрес

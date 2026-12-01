@@ -62,11 +62,13 @@ DEFAULTS = {
     "mic_device": None,
     "mic_gain": 1.0,               # громкость микрофона: 1 — как есть, 2 — вдвое громче
     "mic_sensitivity": 100,        # 100 — слышит всё; меньше — тихий шум и фон отбрасываются
+    "mic_auto_gain": True,         # выравнивать громкость и убирать гул перед распознаванием (помогает тихим микрофонам)
     "use_wake_word": True,         # активация словом «КАР»; выключено — только кнопка с микрофоном
     "wake_words": ["кар", "қар", "кәр", "каар", "car"],
     "use_google_stt": True,        # уточнять распознанную фразу через Google (онлайн)
     "search_when_unsure": True,    # если вопрос непонятен — открыть поиск Google
     "type_press_enter": True,      # «напиши …» после текста нажимает Enter
+    "word_via_com": True,          # «открой ворд и напиши …»: писать в Word через COM (не зависит от фокуса окна)
     "spotify_autoplay": True,      # «включи песню …» в Spotify сама нажимает Play у первого результата
     "health_breaks": True,         # напоминать отдохнуть после долгой работы за компьютером
     "break_after_minutes": 120,    # через сколько минут без перерыва напомнить
@@ -366,7 +368,8 @@ class KarEngine(QObject):
         self.listener = Listener(path, self.on_final, self.on_partial, self.on_listener_error,
                                  device_name=self.cfg.get("mic_device") or None,
                                  gain=float(self.cfg.get("mic_gain", 1.0)),
-                                 sensitivity=int(self.cfg.get("mic_sensitivity", 100)))
+                                 sensitivity=int(self.cfg.get("mic_sensitivity", 100)),
+                                 auto_gain=bool(self.cfg.get("mic_auto_gain", True)))
         if self.mic_off:
             self.listener.muted.set()
         self.listener.start()
@@ -406,6 +409,7 @@ class KarEngine(QObject):
             self.listener.set_device(self.cfg.get("mic_device") or None)
             self.listener.gain = float(self.cfg.get("mic_gain", 1.0))
             self.listener.sensitivity = int(self.cfg.get("mic_sensitivity", 100))
+            self.listener.auto_gain = bool(self.cfg.get("mic_auto_gain", True))
         if "language" in changes and changes["language"] != i18n.lang():
             self.set_language(changes["language"])
 
@@ -421,8 +425,10 @@ class KarEngine(QObject):
     def stt_lang(self):
         return "kk-KZ" if i18n.lang() == "kk" else "ru-RU"
 
-    def set_mic_tuning(self, gain=None, sensitivity=None):
-        """Громкость ввода и чувствительность — на лету, без записи (пишется кнопкой «Сохранить»)."""
+    def set_mic_tuning(self, gain=None, sensitivity=None, auto=None):
+        """Громкость ввода, чувствительность и автовыравнивание — на лету, без записи (пишется кнопкой «Сохранить»)."""
+        if auto is not None and self.listener:
+            self.listener.auto_gain = bool(auto)
         if gain is not None and self.listener:
             self.listener.gain = float(gain)
         if sensitivity is not None and self.listener:
@@ -606,7 +612,9 @@ class KarEngine(QObject):
             return line("mic_blocked")
         if not self.listener or not self.listener.active_name:
             return line("no_mic")
-        return line("mic_ok", t=self.current_mic())
+        text = line("mic_ok", t=self.current_mic())
+        advice = self.listener.mic_report()          # по реальным уровням последних секунд
+        return text + " " + line(advice) if advice else text
 
     def preview_voice(self, overrides):
         """Окно настроек: озвучить пример с ещё не сохранёнными настройками голоса."""
